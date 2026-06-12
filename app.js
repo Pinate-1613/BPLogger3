@@ -844,22 +844,22 @@ function preprocessImage(imgElement) {
     const canvas = document.getElementById('scan-canvas-preview');
     const ctx = canvas.getContext('2d');
     
-    // 1. Resize to constant width for faster OCR execution
-    const maxW = 400;
-    const scale = maxW / imgElement.width;
+    // 1. Resize to constant width for faster OCR execution (use natural dimensions to prevent stretching)
+    const maxW = 800; // Increased width for better high-res character edges
+    const scale = maxW / imgElement.naturalWidth;
     canvas.width = maxW;
-    canvas.height = imgElement.height * scale;
+    canvas.height = imgElement.naturalHeight * scale;
     
     ctx.drawImage(imgElement, 0, 0, canvas.width, canvas.height);
     
-    // 2. Grayscale & Adaptive contrast stretching
+    // 2. Grayscale & Contrast stretching
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const data = imgData.data;
     
     let min = 255;
     let max = 0;
     
-    // First pass: Grayscale and locate min/max pixel intensities
+    // First pass: Find min/max intensities for contrast stretching
     for (let i = 0; i < data.length; i += 4) {
         const r = data[i];
         const g = data[i + 1];
@@ -874,23 +874,15 @@ function preprocessImage(imgElement) {
         if (gray > max) max = gray;
     }
     
-    // Second pass: Linear Contrast stretching and thresholding binarization
-    // Digital LCD numbers are dark segments on lighter background.
-    // Stretching expands the histogram. Binarization makes dark text stark black (0) on white (255) background.
+    // Second pass: Contrast stretching (stretches the histogram to full 0-255 range)
     const spread = max - min || 1;
-    const thresholdLevel = min + (spread * 0.4); // 40% threshold split level
-
     for (let i = 0; i < data.length; i += 4) {
         const gray = data[i];
-        // Contrast stretch
-        const stretched = ((gray - min) / spread) * 255;
+        const stretched = Math.round(((gray - min) / spread) * 255);
         
-        // Dynamic thresholding
-        const binary = stretched < thresholdLevel ? 0 : 255;
-        
-        data[i] = binary;
-        data[i + 1] = binary;
-        data[i + 2] = binary;
+        data[i] = stretched;
+        data[i + 1] = stretched;
+        data[i + 2] = stretched;
     }
     
     ctx.putImageData(imgData, 0, 0);
@@ -931,50 +923,46 @@ async function runOcrScanner(file) {
                 // Initialize Tesseract client worker
                 const worker = await Tesseract.createWorker('eng');
                 
-                // Set characters whitelist (only digits, slashes, whitespace)
-                await worker.setParameters({
-                    tessedit_char_whitelist: '0123456789/ \n\r'
-                });
+                // Recognize from preprocessed canvas
+                let result = await worker.recognize(binCanvas);
+                let text = result.data.text;
+                console.log("OCR Recognized Text (Preprocessed):", text);
                 
-                const result = await worker.recognize(binCanvas);
-                const text = result.data.text;
+                let numbers = text.match(/\b\d{2,3}\b/g);
+                
+                // Fallback: If preprocessed canvas yields no numbers, try original image
+                if (!numbers || numbers.length < 2) {
+                    console.log("Preprocessed failed or too few numbers. Falling back to original image...");
+                    document.getElementById('ocr-loading-text').textContent = 'Re-trying on original photo...';
+                    result = await worker.recognize(previewImg);
+                    text = result.data.text;
+                    console.log("OCR Recognized Text (Original Fallback):", text);
+                    numbers = text.match(/\b\d{2,3}\b/g);
+                }
                 
                 await worker.terminate();
-                
-                console.log("OCR Recognized Text: ", text);
-                
-                // Parse numbers from result string
-                // Extract all numbers containing 2 to 3 digits (typical BP values)
-                const numbers = text.match(/\b\d{2,3}\b/g);
-                
                 loadingSpinner.style.display = 'none';
                 
                 if (numbers && numbers.length >= 2) {
-                    const parsedInts = numbers.map(n => parseInt(n));
+                    const parsed = numbers.map(n => parseInt(n));
+                    // Filter out implausible values
+                    const validNumbers = parsed.filter(num => num >= 30 && num <= 280);
                     
-                    // Sort descending to apply clinical ratio safeguard
-                    // Systolic is always highest (usually 90-190)
-                    // Diastolic is middle (usually 55-110)
-                    // Pulse is lowest / remaining (usually 50-100)
-                    const sorted = [...new Set(parsedInts)].sort((a,b) => b - a);
-                    
-                    let sys = null, dia = null, pulse = null;
-                    
-                    if (sorted.length >= 3) {
-                        sys = sorted[0];
-                        dia = sorted[1];
-                        pulse = sorted[2];
-                    } else if (sorted.length === 2) {
-                        sys = sorted[0];
-                        dia = sorted[1];
+                    if (validNumbers.length >= 2) {
+                        // Extract based on screen reading order: [SYS, DIA, PULSE]
+                        const sys = validNumbers[0];
+                        const dia = validNumbers[1];
+                        const pulse = validNumbers[2] || null;
+                        
+                        // Fill inputs
+                        if (sys >= 70 && sys <= 260) document.getElementById('input-sys').value = sys;
+                        if (dia >= 35 && dia <= 150) document.getElementById('input-dia').value = dia;
+                        if (pulse && pulse >= 35 && pulse <= 220) document.getElementById('input-pulse').value = pulse;
+                        
+                        showToast('Scan extraction complete! Confirm and edit below.');
+                    } else {
+                        showToast('OCR scanner could not isolate digits. Please enter manually.');
                     }
-                    
-                    // Fill inputs
-                    if (sys && sys >= 70 && sys <= 250) document.getElementById('input-sys').value = sys;
-                    if (dia && dia >= 35 && dia <= 150) document.getElementById('input-dia').value = dia;
-                    if (pulse && pulse >= 35 && pulse <= 220) document.getElementById('input-pulse').value = pulse;
-                    
-                    showToast('Scan extraction complete! Confirm and edit below.');
                 } else {
                     showToast('OCR scanner could not isolate digits. Please enter manually.');
                 }
@@ -1006,6 +994,17 @@ function showToast(text) {
 // 9. EVENTS INITIALIZATIONS
 // =============================================================================
 window.addEventListener('DOMContentLoaded', async () => {
+    // Request storage persistence for PWA robustness
+    if (navigator.storage && navigator.storage.persist) {
+        navigator.storage.persist().then(granted => {
+            if (granted) {
+                console.log("Storage persistence granted by browser.");
+            } else {
+                console.log("Storage persistence not granted.");
+            }
+        }).catch(err => console.warn("Persistence request error:", err));
+    }
+
     // 1. Init Database
     try {
         await initDB();
